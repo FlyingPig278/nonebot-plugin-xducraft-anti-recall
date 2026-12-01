@@ -32,14 +32,13 @@ DOWNLOAD_TIMEOUT = 20.0
 
 _EXTENSION_PATTERN = re.compile(r"\.(png|jpe?g|gif|webp|bmp)\b", re.IGNORECASE)
 
-#: 无法结构化保存、只能留个说明的段类型。
+_RICH_TEXT_TYPES = frozenset({"markdown", "json", "xml", "share"})
+
+#: 不能原样回放的段类型的文字说明。
 _SUMMARY_LABELS = {
     "record": "[语音]",
     "video": "[视频]",
     "file": "[文件]",
-    "share": "[分享链接]",
-    "json": "[卡片消息]",
-    "xml": "[XML 消息]",
     "music": "[音乐分享]",
     "location": "[位置]",
     "poke": "[戳一戳]",
@@ -104,6 +103,9 @@ async def encode_message(
             node = await _encode_node(data, bot, depth)
             if node:
                 encoded.append({"type": "forward", "nodes": [node]})
+
+        elif segment_type in _RICH_TEXT_TYPES:
+            encoded.append({"type": segment_type, "data": data})
 
         else:
             encoded.append({
@@ -303,8 +305,18 @@ def decode_message(content: Sequence[Dict[str, Any]], media_dir: str) -> Message
             nodes = item.get("nodes") or []
             message += MessageSegment.text(f"[合并转发 · {len(nodes)} 条]")
 
+        elif item_type in _RICH_TEXT_TYPES:
+            message += MessageSegment(item_type, item["data"])
+
         else:
-            message += MessageSegment.text(str(item.get("summary", "[未知消息]")))
+            # 旧记录保留了 CQ 码，只还原明确支持的富文本段。
+            raw = item.get("raw", "") if item_type == "other" else ""
+            legacy = Message(raw) if raw else None
+            if legacy and len(legacy) == 1 and legacy[0].type in _RICH_TEXT_TYPES:
+                message += legacy[0]
+            else:
+                message += MessageSegment.text(str(item.get("summary", "[未知消息]")))
+
 
     if not message:
         message += MessageSegment.text("[空消息]")

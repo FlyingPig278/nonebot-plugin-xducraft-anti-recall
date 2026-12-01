@@ -7,7 +7,7 @@
 - **不在群里播报。** 撤回被当场喊出来最容易引战，而且是典型的刷屏来源。
   记录只在私聊里查得到，群里一声不响。
 - **只在启用的群里记录。** 未启用的群连消息缓存都不会写。
-- **私聊查询要校验群成员身份。** 否则任何人都能翻到任意群的撤回内容。
+- **私聊查询仅限 SUPERUSER。**
 
 指令（群内，管理员）::
 
@@ -15,7 +15,7 @@
     /反撤回 status      查看状态
     /反撤回 clear       清空本群记录
 
-指令（私聊）::
+指令（私聊，SUPERUSER）::
 
     /撤回               单群直接展示，多群返回数字选择菜单
     /撤回 <群号> [条数]  指定群和条数
@@ -55,8 +55,8 @@ from nonebot_plugin_apscheduler import scheduler  # noqa: E402
 
 __plugin_meta__ = PluginMetadata(
     name="XDUCraft_anti_recall",
-    description="记录群消息撤回，支持图片/表情包/合并转发，私聊查询",
-    usage="群内：/反撤回 on|off|status|clear\n私聊：/撤回 [群号] [条数]",
+    description="记录群消息撤回，支持图片、富文本与合并转发，仅 SUPERUSER 可私聊查询",
+    usage="群内：/反撤回 on|off|status|clear\nSUPERUSER 私聊：/撤回 [群号] [条数]",
     extra={PROTOCOL_KEY: DECLARATION},
 )
 
@@ -290,7 +290,7 @@ async def handle_admin(bot: Bot, event: MessageEvent, args: Message = CommandArg
         changed = feature_gate.set_enabled(FEATURE_KEY, group_id, True)
         await admin_command.finish(
             ("已开启本群反撤回。" if changed else "本群反撤回已经是开启状态。")
-            + "\n撤回内容只能私聊机器人发送 /撤回 查看，群里不会播报。"
+            + "\n仅 SUPERUSER 可私聊机器人发送 /撤回 查看，群里不会播报。"
         )
 
     if action in {"off", "关", "关闭", "停用"}:
@@ -311,7 +311,7 @@ async def handle_admin(bot: Bot, event: MessageEvent, args: Message = CommandArg
             f"已记录：{store.count_recalls(group_id)} 条\n"
             f"保留期：撤回记录 {config['recall_retention_days']} 天，消息缓存 {config['cache_retention_hours']} 小时\n"
             f"保存图片：{'是' if config['save_media'] else '否'}\n"
-            "查询方式：私聊机器人发送 /撤回"
+            "查询方式：仅 SUPERUSER 可私聊机器人发送 /撤回"
         )
 
     await admin_command.finish("用法：/反撤回 on|off|status|clear")
@@ -320,48 +320,10 @@ async def handle_admin(bot: Bot, event: MessageEvent, args: Message = CommandArg
 # ==============================================================================
 # 私聊查询
 # ==============================================================================
-#: (user_id, group_id) -> (是否是成员, 校验时间)
-_membership_cache: Dict[Tuple[int, int], Tuple[bool, float]] = {}
-MEMBERSHIP_TTL = 300.0
-
 #: (bot_id, user_id) -> (失效时间, 菜单中的群号)
 _pending_group_selections: Dict[Tuple[int, int], Tuple[float, List[int]]] = {}
 SELECTION_TTL = 120.0
 _SELECTION_CANCEL_WORDS = {"取消", "/取消", "cancel", "/cancel"}
-
-
-async def _is_group_member(bot: Bot, user_id: int, group_id: int) -> bool:
-    """校验用户确实在群里——否则任何人都能翻到任意群的撤回内容。"""
-    key = (int(user_id), int(group_id))
-    cached = _membership_cache.get(key)
-    now = time.monotonic()
-    if cached is not None and now - cached[1] < MEMBERSHIP_TTL:
-        return cached[0]
-
-    try:
-        await bot.get_group_member_info(group_id=int(group_id), user_id=int(user_id), no_cache=False)
-        result = True
-    except Exception:
-        result = False
-
-    _membership_cache[key] = (result, now)
-    if len(_membership_cache) > 4096:
-        _membership_cache.clear()
-    return result
-
-
-async def _visible_group_stats(bot: Bot, user_id: int, allow_all: bool) -> List[Dict[str, int]]:
-    """该用户能查看的群及其撤回记录数，按最近撤回时间排序。"""
-    candidates = [item for item in store.list_recent_recall_group_stats(limit=30)
-                  if feature_gate.is_plugin_enabled("anti_recall", item["group_id"])]
-    if allow_all:
-        return candidates
-
-    visible = []
-    for item in candidates:
-        if await _is_group_member(bot, user_id, item["group_id"]) and feature_gate.is_plugin_enabled("anti_recall", item["group_id"]):
-            visible.append(item)
-    return visible
 
 
 def _selection_key(event: PrivateMessageEvent) -> Tuple[int, int]:
@@ -404,30 +366,6 @@ def _record_nodes(record: Dict[str, Any], self_id: int) -> List[Dict[str, Any]]:
     # 原消息里的合并转发展开成独立节点，保住每条的发送人和原始时间。
     nodes.extend(decode_forward_nodes(record["content"], MEDIA_DIR, self_id))
     return nodes
-
-
-def _pack_node_bundles(
-    bundles: Sequence[Sequence[Dict[str, Any]]],
-) -> List[List[List[Dict[str, Any]]]]:
-    """按 OneBot 节点上限装箱，同时尽量不拆开同一条撤回记录。"""
-    packs: List[List[List[Dict[str, Any]]]] = []
-    current: List[List[Dict[str, Any]]] = []
-    current_size = 0
-
-    for bundle in bundles:
-        nodes = list(bundle)
-        for offset in range(0, len(nodes), MAX_FORWARD_NODES):
-            chunk = nodes[offset:offset + MAX_FORWARD_NODES]
-            if current and current_size + len(chunk) > MAX_FORWARD_NODES:
-                packs.append(current)
-                current = []
-                current_size = 0
-            current.append(chunk)
-            current_size += len(chunk)
-
-    if current:
-        packs.append(current)
-    return packs
 
 
 async def _send_forward_once(
@@ -473,6 +411,10 @@ def _failed_segment_label(message: Message) -> str:
         "record": "[语音发送失败]",
         "video": "[视频发送失败]",
         "file": "[文件发送失败]",
+        "markdown": "[Markdown 发送失败]",
+        "json": "[卡片发送失败]",
+        "xml": "[XML 消息发送失败]",
+        "share": "[分享链接发送失败]",
         "text": "[文本发送失败]",
     }.get(segment_type, "[消息内容发送失败]")
 
@@ -539,41 +481,35 @@ async def _salvage_node(
     return left_ok and right_ok
 
 
-async def _send_bundle_group(
+async def _send_node_batch(
     bot: Bot,
     user_id: int,
-    bundles: Sequence[Sequence[Dict[str, Any]]],
+    nodes: Sequence[Dict[str, Any]],
     source: str,
 ) -> bool:
-    nodes = [node for bundle in bundles for node in bundle]
     if await _send_forward_once(bot, user_id, nodes, source):
         return True
 
-    if len(bundles) > 1:
-        midpoint = len(bundles) // 2
-        left_ok = await _send_bundle_group(bot, user_id, bundles[:midpoint], source)
-        right_ok = await _send_bundle_group(bot, user_id, bundles[midpoint:], source)
-        return left_ok and right_ok
+    if len(nodes) == 1:
+        return await _salvage_node(bot, user_id, nodes[0], source)
 
-    node_bundle = list(bundles[0])
-    all_ok = True
-    for node in node_bundle:
-        if len(node_bundle) > 1 and await _send_forward_once(bot, user_id, [node], source):
-            continue
-        if not await _salvage_node(bot, user_id, node, source):
-            all_ok = False
-    return all_ok
+    midpoint = len(nodes) // 2
+    left_ok = await _send_node_batch(bot, user_id, nodes[:midpoint], source)
+    right_ok = await _send_node_batch(bot, user_id, nodes[midpoint:], source)
+    return left_ok and right_ok
 
 
 async def _send_records_resilient(
     bot: Bot,
     user_id: int,
-    bundles: Sequence[Sequence[Dict[str, Any]]],
+    nodes: List[Dict[str, Any]],
     source: str,
 ) -> bool:
+    # 嵌套转发节点也参与排序，避免一张卡片内出现 QQ 无法显示的倒序时间。
+    nodes.sort(key=lambda node: node["data"].get("time", float("inf")))
     all_ok = True
-    for pack in _pack_node_bundles(bundles):
-        if not await _send_bundle_group(bot, user_id, pack, source):
+    for offset in range(0, len(nodes), MAX_FORWARD_NODES):
+        if not await _send_node_batch(bot, user_id, nodes[offset:offset + MAX_FORWARD_NODES], source):
             all_ok = False
     return all_ok
 
@@ -605,14 +541,14 @@ async def _send_group_records(
 
     group_names = await _resolve_group_names(bot, {group_id})
     group_label = group_names.get(group_id, str(group_id))
-    bundles = [_record_nodes(record, event.self_id) for record in records]
+    nodes = [node for record in records for node in _record_nodes(record, event.self_id)]
     if (not feature_gate.is_plugin_enabled("anti_recall", group_id)
             or not feature_gate.is_enabled(FEATURE_KEY, group_id)):
         return
     token = _retrieval_group.set(group_id)
     try:
         delivered = await _send_records_resilient(
-            bot, event.user_id, bundles, source=f"{group_label}的撤回记录",
+            bot, event.user_id, nodes, source=f"{group_label}的撤回记录",
         )
     finally:
         _retrieval_group.reset(token)
@@ -668,6 +604,9 @@ async def handle_selection_reply(bot: Bot, event: PrivateMessageEvent):
     group_ids = _get_pending_selection(event)
     if group_ids is None:
         return
+    if not await is_superuser(bot, event):
+        _pending_group_selections.pop(_selection_key(event), None)
+        await selection_reply.finish()
 
     text = event.get_plaintext().strip().lower()
     if text in _SELECTION_CANCEL_WORDS:
@@ -697,16 +636,21 @@ async def handle_query(bot: Bot, event: MessageEvent, args: Message = CommandArg
         return
     if not feature_gate.is_plugin_enabled("anti_recall"):
         return
+    if not await is_superuser(bot, event):
+        await query_command.finish("仅 SUPERUSER 可查看撤回记录。")
 
     raw_args = args.extract_plain_text().strip().split()
-    allow_all = await is_superuser(bot, event)
 
     if not raw_args:
-        stats = await _visible_group_stats(bot, event.user_id, allow_all)
+        stats = [
+            item for item in store.list_recent_recall_group_stats(limit=30)
+            if feature_gate.is_plugin_enabled("anti_recall", item["group_id"])
+            and feature_gate.is_enabled(FEATURE_KEY, item["group_id"])
+        ]
         if not stats:
             await query_command.finish(
                 "没有找到你可以查看的撤回记录。\n"
-                "可能是：你所在的群还没开启反撤回，或者最近没有人撤回消息。"
+                "可能是：已开启反撤回的群最近没有撤回消息。"
             )
         if len(stats) == 1:
             group_id = stats[0]["group_id"]
@@ -733,8 +677,6 @@ async def handle_query(bot: Bot, event: MessageEvent, args: Message = CommandArg
     limit = store.get_effective_group_config(target_group)["max_query_results"]
     if len(raw_args) == 2:
         limit = max(1, min(limit, int(raw_args[1])))
-    if not allow_all and not await _is_group_member(bot, event.user_id, target_group):
-        await query_command.finish(f"你不在群 {target_group} 里，无法查看该群的撤回记录。")
 
     _pending_group_selections.pop(_selection_key(event), None)
     await _send_group_records(bot, event, target_group, limit)

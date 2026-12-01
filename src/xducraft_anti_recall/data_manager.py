@@ -18,6 +18,7 @@
     {"type": "at",      "qq": "10001", "name": "昵称"}
     {"type": "reply",   "id": "消息号"}
     {"type": "forward", "nodes": [{"name","uin","time","content":[...]}]}
+    {"type": "markdown" | "json" | "xml" | "share", "data": {...}}
     {"type": "other",   "raw": "[CQ:...]", "summary": "[语音]"}
 """
 
@@ -361,7 +362,7 @@ class AntiRecallStore:
 
         if conditions:
             query += " WHERE " + " AND ".join(conditions)
-        query += " ORDER BY recalled_at DESC LIMIT ?"
+        query += " ORDER BY recalled_at DESC, id DESC LIMIT ?"
         maximum = (
             self.get_effective_group_config(group_ids[0])["max_query_results"]
             if group_ids is not None and len(group_ids) == 1

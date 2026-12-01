@@ -1,10 +1,14 @@
 """反撤回的用户可见行为与撤回恢复边界。"""
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
+from unittest.mock import AsyncMock
 
 import pytest
 from nonebot.adapters.onebot.v11 import (
+    Adapter,
+    Bot,
     GroupMessageEvent,
     GroupRecallNoticeEvent,
     Message,
@@ -14,6 +18,7 @@ from nonebot.adapters.onebot.v11 import (
 from nonebot.exception import FinishedException
 
 import xducraft_anti_recall as anti_recall
+from xducraft_anti_recall import data_manager
 from xducraft_anti_recall.data_manager import AntiRecallStore
 
 
@@ -84,6 +89,17 @@ def _temp_store(tmp_path: Path) -> AntiRecallStore:
     )
 
 
+class _PrivateBot(Bot):
+    def __init__(self, *, superuser: bool = True):
+        config = SimpleNamespace(superusers={"1000"} if superuser else set())
+        super().__init__(SimpleNamespace(get_name=Adapter.get_name, config=config), "9000")
+        self.send_private_msg = AsyncMock()
+        self.call_api = AsyncMock()
+
+    async def get_group_info(self, group_id: int):
+        return {"group_name": str(group_id)}
+
+
 def test_record_node_is_only_original_content_with_native_timestamp():
     record = {
         "sender_name": "树上的珊瑚",
@@ -111,33 +127,111 @@ async def test_group_query_finishes_without_sending_public_hint():
 
 
 @pytest.mark.asyncio
-async def test_multiple_groups_render_numbered_private_menu(monkeypatch):
-    class Bot:
-        def __init__(self):
-            self.messages: List[str] = []
-
-        async def get_group_info(self, group_id: int):
-            return {"group_name": {2000: "二群", 3000: "三群"}[group_id]}
-
-        async def send_private_msg(self, *, user_id: int, message):
-            self.messages.append(str(message))
-
+async def test_multiple_groups_render_numbered_private_menu(tmp_path, monkeypatch):
+    store = _temp_store(tmp_path)
+    monkeypatch.setattr(anti_recall, "store", store)
+    for group_id in (2000, 3000):
+        store.record_recall(group_id, 1, 1000, "成员", 3000, group_id,
+                            [{"type": "text", "text": f"群 {group_id} 的消息"}])
     event = _private_event()
-    bot = Bot()
-    anti_recall._pending_group_selections.clear()
+    bot = _PrivateBot()
 
-    await anti_recall._send_group_menu(
-        bot,
-        event,
-        [
-            {"group_id": 2000, "count": 3, "latest": 20},
-            {"group_id": 3000, "count": 1, "latest": 10},
-        ],
-    )
+    with pytest.raises(FinishedException):
+        await anti_recall.handle_query(bot, event, Message())
+    menu = bot.send_private_msg.await_args.kwargs["message"]
+    assert "1." in menu and "2." in menu
+    assert "2000" in menu and "3000" in menu
+    selected_group = menu.splitlines()[1].removeprefix("1. ").split("（", 1)[0]
 
-    assert len(bot.messages) == 1
-    assert anti_recall._get_pending_selection(event) == [2000, 3000]
-    anti_recall._pending_group_selections.clear()
+    with pytest.raises(FinishedException):
+        await anti_recall.handle_selection_reply(bot, _private_event("1"))
+    nodes = bot.call_api.await_args.kwargs["messages"]
+    assert nodes[0]["data"]["content"].extract_plain_text() == f"群 {selected_group} 的消息"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", ["", "10001 1"])
+async def test_non_superuser_cannot_list_or_query_recalls(args, tmp_path, monkeypatch):
+    store = _temp_store(tmp_path)
+    store.record_recall(10001, 1, 1000, "成员", 3000, 100, [{"type": "text", "text": "不公开"}])
+    monkeypatch.setattr(anti_recall, "store", store)
+    reply = AsyncMock()
+    monkeypatch.setattr(anti_recall.query_command, "send", reply)
+    bot = _PrivateBot(superuser=False)
+
+    with pytest.raises(FinishedException):
+        await anti_recall.handle_query(bot, _private_event(), Message(args))
+    reply.assert_awaited_once_with("仅 SUPERUSER 可查看撤回记录。")
+    bot.send_private_msg.assert_not_awaited()
+    bot.call_api.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_menu_selection_rechecks_superuser(tmp_path, monkeypatch):
+    store = _temp_store(tmp_path)
+    monkeypatch.setattr(anti_recall, "store", store)
+    for group_id in (2000, 3000):
+        store.record_recall(group_id, 1, 1000, "成员", 3000, 100,
+                            [{"type": "text", "text": "不公开"}])
+    bot = _PrivateBot()
+    with pytest.raises(FinishedException):
+        await anti_recall.handle_query(bot, _private_event(), Message())
+    bot.config.superusers.clear()
+    bot.send_private_msg.reset_mock()
+
+    with pytest.raises(FinishedException):
+        await anti_recall.handle_selection_reply(bot, _private_event("1"))
+    bot.call_api.assert_not_awaited()
+    bot.send_private_msg.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rich_text_survives_persistence_and_replay(tmp_path, monkeypatch):
+    store = _temp_store(tmp_path)
+    monkeypatch.setattr(anti_recall, "store", store)
+    segments = [
+        MessageSegment("markdown", {"content": "**加粗** [链接](https://example.org)"}),
+        MessageSegment("json", {"data": '{"prompt":"卡片","items":[1,2]}'}),
+        MessageSegment("xml", {"data": "<msg>卡片</msg>", "resid": 35}),
+        MessageSegment("share", {"url": "https://example.org", "title": "链接"}),
+    ]
+    message = Message([MessageSegment.text("正文"), *segments])
+    group_event = _group_event().model_copy(update={"message": message, "message_id": 77})
+    bot = _PrivateBot()
+    await anti_recall.handle_record(bot, group_event)
+    await anti_recall.handle_recall(bot, _recall_event())
+
+    with pytest.raises(FinishedException):
+        await anti_recall.handle_query(bot, _private_event(), Message())
+    wire_message = bot.call_api.await_args.kwargs["messages"][0]["data"]["content"]
+    assert [(segment.type, segment.data) for segment in wire_message] == [
+        (segment.type, segment.data) for segment in message
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replay_keeps_latest_recalls_but_sorts_nested_nodes_across_cards(tmp_path, monkeypatch):
+    store = _temp_store(tmp_path)
+    monkeypatch.setattr(anti_recall, "store", store)
+    monkeypatch.setattr(anti_recall, "MAX_FORWARD_NODES", 2)
+    recall_times = iter([100, 110, 110])
+    monkeypatch.setattr(data_manager, "time", SimpleNamespace(time=lambda: next(recall_times)))
+    store.record_recall(10001, 1, 1000, "成员", 3000, 10, [{"type": "text", "text": "不在最近两条"}])
+    store.record_recall(10001, 2, 1000, "成员", 3000, 40, [
+        {"type": "forward", "nodes": [
+            {"name": "成员", "uin": "1000", "time": 20, "content": [{"type": "text", "text": "子节点"}]},
+        ]},
+    ])
+    store.record_recall(10001, 3, 1000, "成员", 3000, 30, [
+        {"type": "other", "raw": '[CQ:json,data={"a":1&#44;"b":2}]', "summary": "[卡片消息]"},
+    ])
+    bot = _PrivateBot()
+
+    with pytest.raises(FinishedException):
+        await anti_recall.handle_query(bot, _private_event(), Message("10001 2"))
+    cards = [call.kwargs["messages"] for call in bot.call_api.await_args_list]
+    assert [[node["data"]["time"] for node in card] for card in cards] == [[20, 30], [40]]
+    assert cards[0][1]["data"]["content"][0] == MessageSegment("json", {"data": '{"a":1,"b":2}'})
 
 
 @pytest.mark.asyncio
@@ -231,7 +325,7 @@ async def test_failed_record_does_not_downgrade_sibling_image_to_text():
     delivered = await anti_recall._send_records_resilient(
         bot,
         user_id=1000,
-        bundles=[[good], [bad]],
+        nodes=[good, bad],
         source="测试群的撤回记录",
     )
 
